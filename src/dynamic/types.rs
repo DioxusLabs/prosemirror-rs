@@ -438,15 +438,10 @@ impl ContentMatch<Dyn> for DynamicContentMatch {
 
     fn inline_content(self) -> bool {
         with_types(|store| {
-            let expr = &store.content_exprs[self.expr_idx];
-            for i in 0..expr.edge_count(self.state) {
-                if let Some((name, _)) = expr.edge(self.state, i) {
-                    if name == "text" || name == "hard_break" || name == "image" {
-                        return true;
-                    }
-                }
-            }
-            false
+            store.content_exprs[self.expr_idx]
+                .edge(self.state, 0)
+                .and_then(|(first, _)| store.node_types.iter().find(|nt| nt.name == first))
+                .is_some_and(|nt| nt.inline)
         })
         .unwrap_or(false)
     }

@@ -257,10 +257,12 @@ impl DynamicSchema {
             content_exprs.push(content_expr);
             let content_expr_idx = content_exprs.len() - 1;
 
-            let has_inline_content = !node_spec.content.is_empty()
-                && (node_spec.content.contains("text") || node_spec.content.contains("inline"));
-            let is_textblock =
-                has_inline_content && (node_spec.inline || (name != "doc" && name != "blockquote"));
+            let is_inline =
+                |name: &str| name == "text" || spec.nodes.get(name).is_some_and(|node| node.inline);
+            let has_inline_content = content_exprs[content_expr_idx]
+                .edge(0, 0)
+                .is_some_and(|(first, _)| is_inline(first));
+            let is_textblock = !is_inline(name) && has_inline_content;
             let allowed_marks = match node_spec.marks.as_deref() {
                 Some("_") => None,
                 Some("") => Some(Vec::new()),
@@ -311,7 +313,7 @@ impl DynamicSchema {
             node_types_data.push(DynamicNodeTypeData {
                 name: name.clone(),
                 // Text nodes are always inline in ProseMirror, even without explicit `inline: true`
-                inline: node_spec.inline || name == "text",
+                inline: is_inline(name),
                 atom: node_spec.atom,
                 isolating: node_spec.isolating,
                 defining: node_spec.defining,

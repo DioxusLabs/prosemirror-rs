@@ -14,6 +14,7 @@ import { Transform, findWrapping, liftTarget } from 'prosemirror-transform';
 import { writeFileSync, mkdirSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { randomEdits } from './random_edits.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -53,10 +54,10 @@ const schema = new Schema(basicSpec);
 // Helpers
 // ---------------------------------------------------------------------------
 
-function save(name, data) {
+function save(name, data, indent = 2) {
   mkdirSync(OUT_DIR, { recursive: true });
   const path = join(OUT_DIR, `${name}.json`);
-  writeFileSync(path, JSON.stringify(data, null, 2));
+  writeFileSync(path, JSON.stringify(data, null, indent));
   console.log(`  wrote ${path}`);
 }
 
@@ -558,4 +559,5 @@ generateReplaceTests();
 generateResolveTests();
 generateRoundtripTests();
 generateTransformWrapLiftTests();
+save('random_edits', randomEdits(), 0);
 console.log('Done.');

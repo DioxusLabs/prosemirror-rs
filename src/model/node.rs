@@ -216,8 +216,7 @@ pub trait Node<S: Schema<Node = Self> + 'static>:
             if from == 0 && to == len {
                 return Cow::Borrowed(self);
             }
-            let (_, rest) = util::split_at_utf16(&text.content, from);
-            let (rest, _) = util::split_at_utf16(rest, to - from);
+            let rest = util::slice_utf16(&text.content, from, to);
 
             Cow::Owned(Self::new_text_node(TextNode {
                 text: Text::from(rest.to_owned()),
@@ -480,8 +479,7 @@ pub trait Node<S: Schema<Node = Self> + 'static>:
                 return String::new();
             }
 
-            let (_, rest) = util::split_at_utf16(text_node.text.as_str(), from);
-            return util::split_at_utf16(rest, to - from).0.to_owned();
+            return util::slice_utf16(text_node.text.as_str(), from, to).to_owned();
         }
 
         let mut result = String::new();

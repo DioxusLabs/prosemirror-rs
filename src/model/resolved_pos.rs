@@ -1,4 +1,4 @@
-use super::{fragment::IndexError, Fragment, Mark, MarkType, Node, Schema};
+use super::{fragment::IndexError, util, Fragment, Mark, MarkType, Node, Schema};
 use derivative::Derivative;
 use displaydoc::Display;
 use std::borrow::Cow;
@@ -245,7 +245,8 @@ impl<'a, S: Schema> ResolvedPos<'a, S> {
         None
     }
 
-    /// Resolve a position in the given document.
+    /// Resolve a position in the given document. Positions are UTF-16 offsets, and resolving one
+    /// that falls inside a character is an error.
     pub fn resolve(doc: &'a S::Node, pos: usize) -> Result<Self, ResolveErr> {
         if pos > doc.content().unwrap().size() {
             return Err(ResolveErr::RangeError { pos });
@@ -270,7 +271,10 @@ impl<'a, S: Schema> ResolvedPos<'a, S> {
                 break;
             }
             node = node.child(index).unwrap();
-            if node.is_text() {
+            if let Some(text_node) = node.text_node() {
+                if !util::is_utf16_boundary(text_node.text.as_str(), rem) {
+                    return Err(IndexError::InsideCharacter(pos).into());
+                }
                 break;
             }
             parent_offset = rem - 1;

@@ -15,7 +15,7 @@ const OPS = [
   'replace', 'delete', 'replaceRange', 'deleteRange', 'split',
   'canSplit', 'canJoin', 'addMark', 'removeMark',
 ];
-const TEXTS = ['ab', 'hello', 'é', 'x y'];
+const TEXTS = ['ab', 'hello', 'é😀', 'x y'];
 
 function spec(names) {
   const { inline, blockquote, image, hardBreak } = names;
@@ -104,6 +104,12 @@ function applyOp(op, doc, from, to, slice, em) {
   return { doc: tr.doc.toJSON(), steps: tr.steps.map((step) => step.toJSON()) };
 }
 
+/** Whether a position falls between the two UTF-16 units of one character. */
+function isInsideCharacter(doc, pos) {
+  const { nodeBefore, nodeAfter, textOffset } = doc.resolve(pos);
+  return textOffset > 0 && !(nodeBefore.text.isWellFormed() && nodeAfter.text.isWellFormed());
+}
+
 export function randomEdits() {
   return Object.entries(SCHEMAS).map(([name, names]) => {
     const schemaSpec = spec(names);
@@ -119,6 +125,9 @@ export function randomEdits() {
         const source = randomDoc();
         const [from, to] = range(doc.content.size);
         const slice = source.slice(...range(source.content.size));
+        // Rust strings cannot represent half of a surrogate pair.
+        if (/\\ud[89a-f]/.test(JSON.stringify(slice.content))) continue;
+        const insideCharacter = isInsideCharacter(doc, from) || isInsideCharacter(doc, to);
         let expected;
         try {
           expected = applyOp(op, doc, from, to, slice, em);
@@ -136,7 +145,7 @@ export function randomEdits() {
               openEnd: slice.openEnd,
             },
           }),
-          expected,
+          ...(insideCharacter ? { insideCharacter } : { expected }),
         });
       }
     }

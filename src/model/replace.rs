@@ -1,4 +1,4 @@
-use super::{fragment::IndexError, Index};
+use super::{fragment::IndexError, util, Index};
 use crate::model::{ContentMatchError, Fragment, Node, NodeType, ResolveErr, ResolvedPos, Schema};
 use crate::util::EitherOrBoth;
 use derivative::Derivative;
@@ -142,6 +142,11 @@ fn insert_into<S: Schema>(
 ) -> Result<Option<Fragment<S>>, InsertError> {
     let Index { index, offset } = content.find_index(dist, false)?;
     let child = content.maybe_child(index);
+    if let Some(text_node) = child.and_then(|c| c.text_node()) {
+        if !util::is_utf16_boundary(text_node.text.as_str(), dist - offset) {
+            return Err(IndexError::InsideCharacter(dist).into());
+        }
+    }
     if offset == dist || matches!(child, Some(c) if c.is_text()) {
         if let Some(p) = parent {
             if open_start == 0

@@ -4,6 +4,7 @@
 
 use prosemirror::dynamic::types::Dyn;
 use prosemirror::dynamic::{DynamicMark, DynamicSchema};
+use prosemirror::model::Node;
 use prosemirror::transform::structure::{can_join, can_split};
 use prosemirror::transform::{MarkOrType, Step, Transform};
 use serde_json::{json, Value};
@@ -15,18 +16,22 @@ fn check_case(schema: &DynamicSchema, case: &Value) -> Result<(), String> {
     let slice = || serde_json::from_value(case["slice"].clone()).unwrap();
     let em = || serde_json::from_value::<DynamicMark>(json!({"type": "em"})).unwrap();
     let expected = &case["expected"];
+    let inside_character = case["insideCharacter"] == true;
+    if inside_character && doc.resolve(from).is_ok() && doc.resolve(to).is_ok() {
+        return Err("resolved a position inside a character".to_string());
+    }
 
     let mut tr = Transform::<Dyn>::new(doc.clone());
     match case["op"].as_str().unwrap() {
         "canSplit" => {
             let actual = can_split::<Dyn>(&doc, from, None, None);
-            return (json!(actual) == *expected)
+            return (inside_character || json!(actual) == *expected)
                 .then_some(())
                 .ok_or(format!("got {actual}"));
         }
         "canJoin" => {
             let actual = can_join::<Dyn>(&doc, from).unwrap_or(false);
-            return (json!(actual) == *expected)
+            return (inside_character || json!(actual) == *expected)
                 .then_some(())
                 .ok_or(format!("got {actual}"));
         }
@@ -34,11 +39,18 @@ fn check_case(schema: &DynamicSchema, case: &Value) -> Result<(), String> {
         "delete" => tr.delete(from, to),
         "replaceRange" => tr.replace_range(from, to, slice()),
         "deleteRange" => tr.delete_range(from, to),
-        "split" => tr.split(from, None, None).map_err(|e| format!("{e:?}"))?,
+        "split" => match tr.split(from, None, None) {
+            Err(_) if inside_character => return Ok(()),
+            result => result.map_err(|e| format!("{e:?}"))?,
+        },
         "addMark" => tr.add_mark(from, to, em()),
         "removeMark" => tr.remove_mark(from, to, Some(MarkOrType::Mark(em()))),
         op => panic!("unknown operation {op}"),
     };
+
+    if inside_character {
+        return tr.doc.check();
+    }
 
     let expected_doc = schema.node_from_json(&expected["doc"]).unwrap();
     if tr.doc != expected_doc {
@@ -76,4 +88,51 @@ fn random_edits_match_js() {
         failures.len(),
         failures[..failures.len().min(5)].join("\n")
     );
+}
+
+#[test]
+fn find_diff_counts_utf16_units() {
+    let schema = DynamicSchema::from_json(&json!({
+        "nodes": {"doc": {"content": "text*"}, "text": {}},
+    }))
+    .unwrap();
+    schema.with_types(|| {
+        let doc = |text: &str| {
+            schema
+                .node_from_json(
+                    &json!({"type": "doc", "content": [{"type": "text", "text": text}]}),
+                )
+                .unwrap()
+        };
+        let (a, b) = (doc("é😀x😀é"), doc("é😀y😀é"));
+        let (a, b) = (a.content().unwrap(), b.content().unwrap());
+        assert_eq!(a.find_diff_start(b, 0), Some(3));
+        assert_eq!(a.find_diff_end(b, a.size(), b.size()), Some((4, 4)));
+    });
+}
+
+#[test]
+fn steps_inside_a_character_fail() {
+    let schema = DynamicSchema::from_json(&json!({
+        "nodes": {"doc": {"content": "text*"}, "text": {}},
+        "marks": {"em": {}},
+    }))
+    .unwrap();
+    schema.with_types(|| {
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [{"type": "text", "text": "a😀b"}]}))
+            .unwrap();
+        for step in [
+            json!({"stepType": "replace", "from": 2, "to": 4}),
+            json!({"stepType": "replace", "from": 0, "to": 2}),
+            json!({"stepType": "addMark", "from": 0, "to": 2, "mark": {"type": "em"}}),
+            json!({
+                "stepType": "replaceAround", "from": 0, "to": 4, "gapFrom": 0, "gapTo": 1, "insert": 1,
+                "slice": {"content": [{"type": "text", "text": "😀"}]},
+            }),
+        ] {
+            let parsed: Step<Dyn> = serde_json::from_value(step.clone()).unwrap();
+            assert!(parsed.apply(&doc).is_err(), "applied {step}");
+        }
+    });
 }

@@ -10,6 +10,8 @@ use thiserror::Error;
 pub enum IndexError {
     /// Index is out of bounds {0}
     OutOfBounds(usize),
+    /// Index {0} is inside a character
+    InsideCharacter(usize),
 }
 
 /// A fragment represents a node's collection of child nodes.
@@ -174,16 +176,12 @@ impl<S: Schema> Fragment<S> {
             }
             if let (Some(a), Some(b)) = (child_a.text_node(), child_b.text_node()) {
                 if a.text != b.text {
-                    let mut j = 0;
-                    let a_str = a.text.as_str();
-                    let b_str = b.text.as_str();
-                    while j < a_str.len()
-                        && j < b_str.len()
-                        && a_str.as_bytes()[j] == b_str.as_bytes()[j]
-                    {
-                        j += 1;
-                    }
-                    return Some(pos + j);
+                    let same: usize = (a.text.as_str().chars())
+                        .zip(b.text.as_str().chars())
+                        .take_while(|(a, b)| a == b)
+                        .map(|(c, _)| c.len_utf16())
+                        .sum();
+                    return Some(pos + same);
                 }
             }
             if child_a.child_count() > 0 || child_b.child_count() > 0 {
@@ -231,19 +229,12 @@ impl<S: Schema> Fragment<S> {
             }
             if let (Some(a), Some(b)) = (child_a.text_node(), child_b.text_node()) {
                 if a.text != b.text {
-                    let a_str = a.text.as_str();
-                    let b_str = b.text.as_str();
-                    let mut same = 0;
-                    let min_size = a_str.len().min(b_str.len());
-                    while same < min_size
-                        && a_str.as_bytes()[a_str.len() - same - 1]
-                            == b_str.as_bytes()[b_str.len() - same - 1]
-                    {
-                        same += 1;
-                        pos_a -= 1;
-                        pos_b -= 1;
-                    }
-                    return Some((pos_a, pos_b));
+                    let same: usize = (a.text.as_str().chars().rev())
+                        .zip(b.text.as_str().chars().rev())
+                        .take_while(|(a, b)| a == b)
+                        .map(|(c, _)| c.len_utf16())
+                        .sum();
+                    return Some((pos_a - same, pos_b - same));
                 }
             }
             if child_a.child_count() > 0 || child_b.child_count() > 0 {
@@ -282,7 +273,8 @@ impl<S: Schema> Fragment<S> {
         }
     }
 
-    /// Cut out the sub-fragment between the two given positions.
+    /// Cut out the sub-fragment between the two given positions. A position inside a character is
+    /// rounded down to the start of that character.
     pub fn cut<R: RangeBounds<usize>>(&self, range: R) -> Self {
         let from = util::from(&range);
         let to = util::to(&range, self.size);
@@ -379,15 +371,7 @@ impl<S: Schema> Fragment<S> {
             &mut move |node, pos, _parent, _index| {
                 if let Some(txt_node) = node.text_node() {
                     let txt = &txt_node.text;
-                    let (rest, skip) = if from > pos {
-                        let skip = from - pos;
-                        (util::split_at_utf16(txt.as_str(), skip).1, skip)
-                    } else {
-                        (txt.as_str(), 0)
-                    };
-
-                    let end = to - pos;
-                    let slice = util::split_at_utf16(rest, end - skip).0;
+                    let slice = util::slice_utf16(txt.as_str(), from.saturating_sub(pos), to - pos);
 
                     text.push_str(slice);
                     separated = block_separator.is_none();

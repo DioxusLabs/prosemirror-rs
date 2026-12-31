@@ -408,7 +408,7 @@ impl<S: Schema> Fitter<S> {
             actual_open_end = -1;
         }
 
-        self.placed = add_to_fragment(&self.placed, frontier_depth, &Fragment::from(add));
+        self.placed = add_to_fragment(&self.placed, frontier_depth, &Fragment::from_array(add));
         self.frontier[frontier_depth].match_ = match_;
 
         if to_end

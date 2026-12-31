@@ -410,10 +410,37 @@ pub fn drop_point<S: Schema>(doc: &S::Node, pos: usize, slice: &Slice<S>) -> Opt
     None
 }
 
+/// Check whether the content of `b` can be appended to `a`, treating linebreak replacement nodes
+/// as text.
+fn can_append_with_substituted_linebreaks<S: Schema>(a: &S::Node, b: &S::Node) -> bool {
+    let Ok(mut content_match) = a.content_match_at(a.child_count()) else {
+        return false;
+    };
+    let linebreak_replacement = a.find_linebreak_replacement_type();
+    for child in b.content().map_or(&[][..], |content| content.children()) {
+        let child_type = if Some(child.r#type()) == linebreak_replacement {
+            S::Node::text("").r#type()
+        } else {
+            child.r#type()
+        };
+        match content_match.match_type(child_type) {
+            Some(next) => content_match = next,
+            None => return false,
+        }
+        if child
+            .marks()
+            .is_some_and(|marks| !a.r#type().allow_marks(marks))
+        {
+            return false;
+        }
+    }
+    content_match.valid_end()
+}
+
 /// Check if two nodes are joinable (compatible content)
 pub fn joinable<S: Schema>(a: Option<&S::Node>, b: Option<&S::Node>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => !a.is_leaf() && a.r#type().compatible_content(b.r#type()),
+        (Some(a), Some(b)) => !a.is_leaf() && can_append_with_substituted_linebreaks::<S>(a, b),
         _ => false,
     }
 }

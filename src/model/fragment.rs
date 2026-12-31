@@ -4,6 +4,7 @@ use displaydoc::Display;
 use serde::{Deserialize, Serialize, Serializer};
 use std::borrow::Cow;
 use std::ops::RangeBounds;
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Copy, Clone, Debug, Error, Display, PartialEq, Eq)]
@@ -18,18 +19,36 @@ pub enum IndexError {
 ///
 /// Like nodes, fragments are persistent data structures, and you should not mutate them or their
 /// content. Rather, you create new instances whenever needed. The API tries to make this easy.
+///
+/// Clones share their children, so cloning takes constant time.
 #[derive(Derivative, Deserialize, Eq)]
-#[derivative(Debug(bound = ""), Clone(bound = ""), PartialEq(bound = ""))]
+#[derivative(Debug(bound = ""), Clone(bound = ""))]
 #[serde(from = "Vec<S::Node>")]
 pub struct Fragment<S: Schema> {
-    inner: Vec<S::Node>,
+    /// The children, shared between clones. `None` when empty, so that `EMPTY` can be a constant.
+    inner: Option<Arc<Vec<S::Node>>>,
     size: usize,
 }
 
+impl<S: Schema> PartialEq for Fragment<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size
+            && (matches!((&self.inner, &other.inner), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+                || self.children() == other.children())
+    }
+}
+
 impl<S: Schema> Fragment<S> {
+    fn from_parts(children: Vec<S::Node>, size: usize) -> Self {
+        Fragment {
+            inner: (!children.is_empty()).then(|| Arc::new(children)),
+            size,
+        }
+    }
+
     /// An empty fragment
     pub const EMPTY: Self = Fragment {
-        inner: Vec::new(),
+        inner: None,
         size: 0,
     };
     /// Reference to an empty fragment
@@ -40,39 +59,33 @@ impl<S: Schema> Fragment<S> {
         if from == to {
             return Fragment::new();
         }
-        if from == 0 && to == self.inner.len() {
+        if from == 0 && to == self.child_count() {
             return self.clone();
         }
-        Fragment::from(self.inner[from..to].to_vec())
+        Fragment::from(self.children()[from..to].to_vec())
     }
 
     /// Prepend a single node to this fragment.
     pub fn add_to_start(&self, node: S::Node) -> Self {
         let node_size = node.node_size();
-        let mut new_inner = Vec::with_capacity(self.inner.len() + 1);
+        let mut new_inner = Vec::with_capacity(self.child_count() + 1);
         new_inner.push(node);
-        new_inner.extend_from_slice(&self.inner);
-        Fragment {
-            size: self.size + node_size,
-            inner: new_inner,
-        }
+        new_inner.extend_from_slice(self.children());
+        Fragment::from_parts(new_inner, self.size + node_size)
     }
 
     /// Append a single node to this fragment.
     pub fn add_to_end(&self, node: S::Node) -> Self {
         let node_size = node.node_size();
-        let mut new_inner = self.inner.clone();
+        let mut new_inner = self.children().to_vec();
         new_inner.push(node);
-        Fragment {
-            inner: new_inner,
-            size: self.size + node_size,
-        }
+        Fragment::from_parts(new_inner, self.size + node_size)
     }
 
     /// Iterate over children calling `f(node, offset, index)`.
     pub fn for_each<F: FnMut(&S::Node, usize, usize)>(&self, mut f: F) {
         let mut pos = 0;
-        for (i, child) in self.inner.iter().enumerate() {
+        for (i, child) in self.children().iter().enumerate() {
             f(child, pos, i);
             pos += child.node_size();
         }
@@ -82,7 +95,7 @@ impl<S: Schema> Fragment<S> {
     /// Walks down the tree until finding the node that covers the position.
     pub fn node_at(&self, pos: usize) -> Option<&S::Node> {
         let mut remaining = pos;
-        for child in &self.inner {
+        for child in self.children() {
             let end = child.node_size();
             if end > remaining {
                 if child.is_leaf() || remaining == 0 {
@@ -133,22 +146,22 @@ impl<S: Schema> Fragment<S> {
 
     /// Get a slice to all child nodes
     pub fn children(&self) -> &[S::Node] {
-        &self.inner[..]
+        self.inner.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// The first child of the fragment wrapped in `Some`, or `None` if it is empty.
     pub fn first_child(&self) -> Option<&S::Node> {
-        self.inner.first()
+        self.children().first()
     }
 
     /// The last child of the fragment wrapped in `Some`, or `None` if it is empty.
     pub fn last_child(&self) -> Option<&S::Node> {
-        self.inner.last()
+        self.children().last()
     }
 
     /// The number of child nodes in this fragment.
     pub fn child_count(&self) -> usize {
-        self.inner.len()
+        self.children().len()
     }
 
     /// Find the first position at which this fragment and another fragment differ,
@@ -157,15 +170,15 @@ impl<S: Schema> Fragment<S> {
         let mut i = 0;
         let mut pos = pos;
         loop {
-            if i == self.inner.len() || i == other.inner.len() {
-                return if self.inner.len() == other.inner.len() {
+            if i == self.child_count() || i == other.child_count() {
+                return if self.child_count() == other.child_count() {
                     None
                 } else {
                     Some(pos)
                 };
             }
-            let child_a = &self.inner[i];
-            let child_b = &other.inner[i];
+            let child_a = &self.children()[i];
+            let child_b = &other.children()[i];
             if child_a == child_b {
                 pos += child_a.node_size();
                 i += 1;
@@ -204,8 +217,8 @@ impl<S: Schema> Fragment<S> {
         mut pos_a: usize,
         mut pos_b: usize,
     ) -> Option<(usize, usize)> {
-        let mut i_a = self.inner.len();
-        let mut i_b = other.inner.len();
+        let mut i_a = self.child_count();
+        let mut i_b = other.child_count();
         loop {
             if i_a == 0 || i_b == 0 {
                 return if i_a == i_b {
@@ -216,8 +229,8 @@ impl<S: Schema> Fragment<S> {
             }
             i_a -= 1;
             i_b -= 1;
-            let child_a = &self.inner[i_a];
-            let child_b = &other.inner[i_b];
+            let child_a = &self.children()[i_a];
+            let child_b = &other.children()[i_b];
             let size = child_a.node_size();
             if child_a == child_b {
                 pos_a -= size;
@@ -250,27 +263,29 @@ impl<S: Schema> Fragment<S> {
     }
 
     /// Create a new fragment containing the combined content of this fragment and the other.
-    pub fn append(mut self, mut other: Self) -> Self {
-        if let Some(first) = other.first_child() {
-            if let Some(last) = self.inner.last_mut() {
-                if let Some(n1) = last.text_node() {
-                    if let Some(n2) = n1.same_markup(first) {
-                        let mid = n1
-                            .with_text(Text::from(n1.text.as_str().to_owned() + n2.text.as_str()));
-                        *last = S::Node::from(mid);
-                        other.inner.remove(0);
-                    }
-                }
+    pub fn append(self, other: Self) -> Self {
+        let Some(first) = other.first_child() else {
+            return self;
+        };
+        let Some(last) = self.last_child() else {
+            return other;
+        };
+        let joined = last.text_node().and_then(|n1| {
+            let n2 = n1.same_markup(first)?;
+            let text = Text::from(n1.text.as_str().to_owned() + n2.text.as_str());
+            Some(S::Node::from(n1.with_text(text)))
+        });
 
-                self.inner.append(&mut other.inner);
-                self.size += other.size;
-                self
-            } else {
-                other
-            }
-        } else {
-            self
+        let size = self.size + other.size;
+        let mut children = Vec::from(self);
+        let mut rest = other.children();
+        if let Some(joined) = joined {
+            children.pop();
+            children.push(joined);
+            rest = &rest[1..];
         }
+        children.extend_from_slice(rest);
+        Fragment::from_parts(children, size)
     }
 
     /// Cut out the sub-fragment between the two given positions. A position inside a character is
@@ -289,7 +304,7 @@ impl<S: Schema> Fragment<S> {
             let mut pos = 0;
             let mut i = 0;
             while pos < to {
-                let child = &self.inner[i];
+                let child = &self.children()[i];
                 let end = pos + child.node_size();
                 if end > from {
                     let new_child = if pos < from || end > to {
@@ -315,10 +330,7 @@ impl<S: Schema> Fragment<S> {
                 i += 1;
             }
         }
-        Fragment {
-            inner: result,
-            size,
-        }
+        Fragment::from_parts(result, size)
     }
 
     /// Invoke a callback for all descendant nodes between the given two positions (relative to
@@ -332,7 +344,7 @@ impl<S: Schema> Fragment<S> {
         parent: Option<&S::Node>,
     ) {
         let mut pos = 0;
-        for (index, child) in self.inner.iter().enumerate() {
+        for (index, child) in self.children().iter().enumerate() {
             let end = pos + child.node_size();
             if pos >= to {
                 break;
@@ -392,33 +404,33 @@ impl<S: Schema> Fragment<S> {
     }
     /// Create a new fragment in which the node at the given index is replaced by the given node.
     pub fn replace_child(&self, index: usize, node: S::Node) -> Cow<'_, Self> {
-        let (before, rest) = self.inner.split_at(index);
+        let (before, rest) = self.children().split_at(index);
         let (current, after) = rest.split_first().unwrap();
 
         if *current == node {
             Cow::Borrowed(self)
         } else {
             let size = self.size + node.node_size() - current.node_size();
-            let mut copy = Vec::with_capacity(self.inner.capacity());
+            let mut copy = Vec::with_capacity(self.child_count());
             copy.extend_from_slice(before);
             copy.push(node);
             copy.extend_from_slice(after);
-            Cow::Owned(Fragment { inner: copy, size })
+            Cow::Owned(Fragment::from_parts(copy, size))
         }
     }
 
     /// Get the child node at the given index. Panics when the index is out of range.
     pub fn child(&self, index: usize) -> &S::Node {
-        &self.inner[index]
+        &self.children()[index]
     }
 
     /// Get the child node at the given index, if it exists.
     pub fn maybe_child(&self, index: usize) -> Option<&S::Node> {
-        self.inner.get(index)
+        self.children().get(index)
     }
 
     pub(crate) fn find_index(&self, pos: usize, round: bool) -> Result<Index, IndexError> {
-        let len = self.inner.len();
+        let len = self.child_count();
         match pos {
             0 => Ok(Index {
                 index: 0,
@@ -431,7 +443,7 @@ impl<S: Schema> Fragment<S> {
             p if p > self.size => Err(IndexError::OutOfBounds(p)),
             p => {
                 let mut cur_pos = 0;
-                for (i, cur) in self.inner.iter().enumerate() {
+                for (i, cur) in self.children().iter().enumerate() {
                     let end = cur_pos + cur.node_size();
                     if end >= p {
                         if (end == p) || round {
@@ -457,7 +469,7 @@ impl<S: Schema> Fragment<S> {
 impl<S: Schema> Default for Fragment<S> {
     fn default() -> Self {
         Self {
-            inner: Vec::new(),
+            inner: None,
             size: 0,
         }
     }
@@ -468,20 +480,20 @@ impl<S: Schema> Serialize for Fragment<S> {
     where
         Sr: Serializer,
     {
-        self.inner.serialize(serializer)
+        self.children().serialize(serializer)
     }
 }
 
 impl<S: Schema> From<Vec<S::Node>> for Fragment<S> {
     fn from(src: Vec<S::Node>) -> Fragment<S> {
         let size = src.iter().map(|x| x.node_size()).sum::<usize>();
-        Fragment { inner: src, size }
+        Fragment::from_parts(src, size)
     }
 }
 
 impl<S: Schema> From<Fragment<S>> for Vec<S::Node> {
     fn from(src: Fragment<S>) -> Vec<S::Node> {
-        src.inner
+        src.inner.map(Arc::unwrap_or_clone).unwrap_or_default()
     }
 }
 

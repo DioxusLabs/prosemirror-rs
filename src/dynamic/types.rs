@@ -9,7 +9,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::ops::RangeBounds;
+use std::ops::{Deref, DerefMut, RangeBounds};
+use std::sync::Arc;
 
 thread_local! {
     pub(crate) static DYN_TYPES: RefCell<Option<&'static DynTypeStore>> = const { RefCell::new(None) };
@@ -874,8 +875,15 @@ pub fn with_types_scope<R>(store: &'static DynTypeStore, f: impl FnOnce() -> R) 
 /// Text nodes store a `TextNode<Dyn>`. Element and leaf nodes store a
 /// `Fragment<Dyn>` for their children. This is the canonical representation
 /// used by all model and transform operations.
+///
+/// This is a cheap handle to shared data: cloning it does not copy the tree below it. The data is
+/// reachable through `Deref`.
 #[derive(Debug, Clone)]
-pub struct DynamicNode {
+pub struct DynamicNode(Arc<DynamicNodeData>);
+
+/// The data of a [`DynamicNode`].
+#[derive(Debug, Clone)]
+pub struct DynamicNodeData {
     /// The type index into the schema's node_types array
     pub type_idx: usize,
     /// The type name (cached for serialization)
@@ -887,6 +895,21 @@ pub struct DynamicNode {
     inner: DynNodeInner,
 }
 
+impl Deref for DynamicNode {
+    type Target = DynamicNodeData;
+
+    fn deref(&self) -> &DynamicNodeData {
+        &self.0
+    }
+}
+
+impl DerefMut for DynamicNode {
+    /// Copies the node's own data first if it is shared. Its children stay shared.
+    fn deref_mut(&mut self) -> &mut DynamicNodeData {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum DynNodeInner {
     /// An element or leaf node with optional content
@@ -896,6 +919,18 @@ enum DynNodeInner {
 }
 
 impl DynamicNode {
+    fn from_data(data: DynamicNodeData) -> Self {
+        DynamicNode(Arc::new(data))
+    }
+
+    /// Whether both handles refer to the same shared node.
+    ///
+    /// Edits keep the nodes they don't touch, so this is a constant-time way to skip unchanged
+    /// parts when comparing two versions of a document.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Recalculate from children — not needed when using Fragment, but
     /// kept for compatibility with `DynamicSchema::node_from_json`.
     pub fn recalc(&mut self, type_idx: usize) {
@@ -1041,6 +1076,9 @@ fn attrs_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 
 impl PartialEq for DynamicNode {
     fn eq(&self, other: &Self) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
         self.type_idx == other.type_idx
             && attrs_eq(&self.attrs, &other.attrs)
             && self.marks == other.marks
@@ -1139,7 +1177,7 @@ impl<'de> Deserialize<'de> for DynamicNode {
 
         if let Some(text) = helper.text {
             let text_obj = Text::from(text);
-            Ok(DynamicNode {
+            Ok(DynamicNode::from_data(DynamicNodeData {
                 type_idx,
                 type_name: helper.type_name,
                 attrs: attrs.clone(),
@@ -1148,16 +1186,16 @@ impl<'de> Deserialize<'de> for DynamicNode {
                     text: text_obj,
                     marks: marks_set,
                 }),
-            })
+            }))
         } else {
             let frag = Fragment::from(helper.content);
-            Ok(DynamicNode {
+            Ok(DynamicNode::from_data(DynamicNodeData {
                 type_idx,
                 type_name: helper.type_name,
                 attrs,
                 marks: marks_set,
                 inner: DynNodeInner::Element { content: frag },
-            })
+            }))
         }
     }
 }
@@ -1482,7 +1520,7 @@ impl NodeType<Dyn> for DynamicNodeType {
             )
         })
         .unwrap_or_default();
-        DynamicNode {
+        DynamicNode::from_data(DynamicNodeData {
             type_idx: self.idx,
             type_name: name,
             attrs,
@@ -1490,7 +1528,7 @@ impl NodeType<Dyn> for DynamicNodeType {
             inner: DynNodeInner::Element {
                 content: content.cloned().unwrap_or_default(),
             },
-        }
+        })
     }
 
     fn create(
@@ -1552,13 +1590,13 @@ impl Node<Dyn> for DynamicNode {
                 .unwrap_or(0)
         })
         .unwrap_or(0);
-        DynamicNode {
+        DynamicNode::from_data(DynamicNodeData {
             type_idx,
             type_name: "text".to_string(),
             attrs: serde_json::Value::Null,
             marks: node.marks.clone(),
             inner: DynNodeInner::Text(node),
-        }
+        })
     }
 
     fn text<A: Into<String>>(text: A) -> Self {
@@ -1571,7 +1609,7 @@ impl Node<Dyn> for DynamicNode {
                 .unwrap_or(0)
         })
         .unwrap_or(0);
-        DynamicNode {
+        DynamicNode::from_data(DynamicNodeData {
             type_idx,
             type_name: "text".to_string(),
             attrs: serde_json::Value::Null,
@@ -1580,7 +1618,7 @@ impl Node<Dyn> for DynamicNode {
                 text: Text::from(s),
                 marks: MarkSet::new(),
             }),
-        }
+        })
     }
 
     fn content(&self) -> Option<&Fragment<Dyn>> {
@@ -1638,7 +1676,7 @@ impl Node<Dyn> for DynamicNode {
             DynNodeInner::Text(_) => self.clone(),
             DynNodeInner::Element { content } => {
                 let new_content = map(content);
-                DynamicNode {
+                DynamicNode::from_data(DynamicNodeData {
                     type_idx: self.type_idx,
                     type_name: self.type_name.clone(),
                     attrs: self.attrs.clone(),
@@ -1646,7 +1684,7 @@ impl Node<Dyn> for DynamicNode {
                     inner: DynNodeInner::Element {
                         content: new_content,
                     },
-                }
+                })
             }
         }
     }
@@ -1661,13 +1699,13 @@ impl Node<Dyn> for DynamicNode {
             _ => serde_json::Map::new(),
         };
         new_attrs.insert(attr.to_string(), value);
-        DynamicNode {
+        DynamicNode::from_data(DynamicNodeData {
             type_idx: self.type_idx,
             type_name: self.type_name.clone(),
             attrs: serde_json::Value::Object(new_attrs),
             marks: self.marks.clone(),
             inner: self.inner.clone(),
-        }
+        })
     }
 
     fn node_size(&self) -> usize {
@@ -1766,13 +1804,13 @@ impl From<TextNode<Dyn>> for DynamicNode {
                 .unwrap_or(0)
         })
         .unwrap_or(0);
-        DynamicNode {
+        DynamicNode::from_data(DynamicNodeData {
             type_idx,
             type_name: "text".to_string(),
             attrs: serde_json::Value::Null,
             marks: tn.marks.clone(),
             inner: DynNodeInner::Text(tn),
-        }
+        })
     }
 }
 
